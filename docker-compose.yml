@@ -1,0 +1,265 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────
+#  ClipForge AI — Local Development Stack
+# ─────────────────────────────────────────────
+
+networks:
+  clipforge-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  uploads_tmp:
+
+services:
+
+  # ── Infrastructure ──────────────────────────
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: clipforge
+      POSTGRES_USER: clipforge
+      POSTGRES_PASSWORD: clipforge_secret
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./shared/schemas/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - clipforge-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clipforge"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - clipforge-net
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: clipforge
+      MINIO_ROOT_PASSWORD: clipforge_secret
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    networks:
+      - clipforge-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ── Application Services ────────────────────
+
+  api-gateway:
+    build:
+      context: ./api-gateway
+      dockerfile: Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://clipforge:clipforge_secret@postgres:5432/clipforge
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: supersecret_jwt_key_replace_in_prod
+      UPLOAD_SERVICE_URL: http://upload-service:3002
+      ORCHESTRATOR_URL: http://orchestrator:8000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    networks:
+      - clipforge-net
+    volumes:
+      - ./api-gateway/src:/app/src
+    restart: unless-stopped
+
+  upload-service:
+    build:
+      context: ./upload-service
+      dockerfile: Dockerfile
+    ports:
+      - "3002:3002"
+    environment:
+      NODE_ENV: development
+      REDIS_URL: redis://redis:6379
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: 9000
+      MINIO_ACCESS_KEY: clipforge
+      MINIO_SECRET_KEY: clipforge_secret
+      MINIO_BUCKET: clipforge-videos
+      DATABASE_URL: postgresql://clipforge:clipforge_secret@postgres:5432/clipforge
+    depends_on:
+      - redis
+      - minio
+    networks:
+      - clipforge-net
+    volumes:
+      - uploads_tmp:/tmp/uploads
+    restart: unless-stopped
+
+  orchestrator:
+    build:
+      context: ./orchestrator
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgresql://clipforge:clipforge_secret@postgres:5432/clipforge
+      AUDIO_AGENT_URL: http://agent-audio:8001
+      SCENE_AGENT_URL: http://agent-scene:8002
+      CLIP_AGENT_URL: http://agent-clip:8003
+      SUBTITLE_AGENT_URL: http://agent-subtitle:8004
+      COLOR_AGENT_URL: http://agent-color:8005
+      FULLEDIT_AGENT_URL: http://agent-fulledit:8006
+    depends_on:
+      - redis
+      - postgres
+    networks:
+      - clipforge-net
+    restart: unless-stopped
+
+  video-engine:
+    build:
+      context: ./video-engine
+      dockerfile: Dockerfile
+    ports:
+      - "8010:8010"
+    environment:
+      REDIS_URL: redis://redis:6379
+      MINIO_ENDPOINT: minio
+      MINIO_PORT: 9000
+      MINIO_ACCESS_KEY: clipforge
+      MINIO_SECRET_KEY: clipforge_secret
+      MINIO_BUCKET: clipforge-videos
+      GPU_ENABLED: "false"  # set true on GPU nodes
+    depends_on:
+      - redis
+      - minio
+    networks:
+      - clipforge-net
+    volumes:
+      - uploads_tmp:/tmp/processing
+    restart: unless-stopped
+
+  # ── AI Agents ───────────────────────────────
+
+  agent-audio:
+    build:
+      context: ./agents/audio
+      dockerfile: Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      AGENT_NAME: audio
+      REDIS_URL: redis://redis:6379
+      MINIO_ENDPOINT: minio:9000
+    depends_on: [redis, minio]
+    networks:
+      - clipforge-net
+
+  agent-scene:
+    build:
+      context: ./agents/scene
+      dockerfile: Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      AGENT_NAME: scene
+      REDIS_URL: redis://redis:6379
+    depends_on: [redis]
+    networks:
+      - clipforge-net
+
+  agent-clip:
+    build:
+      context: ./agents/clip
+      dockerfile: Dockerfile
+    ports:
+      - "8003:8003"
+    environment:
+      AGENT_NAME: clip
+      REDIS_URL: redis://redis:6379
+    depends_on: [redis]
+    networks:
+      - clipforge-net
+
+  agent-subtitle:
+    build:
+      context: ./agents/subtitle
+      dockerfile: Dockerfile
+    ports:
+      - "8004:8004"
+    environment:
+      AGENT_NAME: subtitle
+      REDIS_URL: redis://redis:6379
+    depends_on: [redis]
+    networks:
+      - clipforge-net
+
+  agent-color:
+    build:
+      context: ./agents/color
+      dockerfile: Dockerfile
+    ports:
+      - "8005:8005"
+    environment:
+      AGENT_NAME: color
+      REDIS_URL: redis://redis:6379
+    depends_on: [redis]
+    networks:
+      - clipforge-net
+
+  agent-fulledit:
+    build:
+      context: ./agents/fulledit
+      dockerfile: Dockerfile
+    ports:
+      - "8006:8006"
+    environment:
+      AGENT_NAME: fulledit
+      REDIS_URL: redis://redis:6379
+      AUDIO_AGENT_URL: http://agent-audio:8001
+      SCENE_AGENT_URL: http://agent-scene:8002
+      CLIP_AGENT_URL: http://agent-clip:8003
+    depends_on: [redis]
+    networks:
+      - clipforge-net
+
+  # ── Frontend ────────────────────────────────
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: development
+    ports:
+      - "3000:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:3001
+      NEXT_PUBLIC_WS_URL: ws://localhost:3001
+    volumes:
+      - ./frontend/src:/app/src
+    depends_on:
+      - api-gateway
+    networks:
+      - clipforge-net
